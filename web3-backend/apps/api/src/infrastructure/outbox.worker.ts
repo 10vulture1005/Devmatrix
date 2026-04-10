@@ -1,6 +1,6 @@
 import { createLogger } from '@web3social/logger';
 import { sql } from '@web3social/db';
-import { config } from '../../config/index.js';
+import { config } from '../config/index.js';
 
 const logger = createLogger('outbox-worker');
 

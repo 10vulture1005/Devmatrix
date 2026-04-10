@@ -13,7 +13,7 @@ import {
   outboxEvents,
 } from '@web3social/db';
 import { sql } from '@web3social/db';
-import { UnauthorizedError, ConflictError } from '@web3social/errors';
+import { UnauthorizedError } from '@web3social/errors';
 import { createLogger } from '@web3social/logger';
 import { getRedisClient } from '@web3social/queue';
 import { config } from '../../config/index.js';
@@ -48,6 +48,15 @@ export function verifyWalletSignature(message: string, signature: string): strin
 
 // ─── Token generation ────────────────────────────────────────────────────────
 
+function parseExpiresIn(value: string): number {
+  const match = value.match(/^(\d+)([smhd])$/);
+  if (!match) return 900; // 15 minutes default
+  const num = parseInt(match[1]!, 10);
+  const unit = match[2]!;
+  const multipliers: Record<string, number> = { s: 1, m: 60, h: 3600, d: 86400 };
+  return num * (multipliers[unit] ?? 60);
+}
+
 function generateAccessToken(userId: string, roles: string[], sessionId: string): string {
   const payload: Omit<JwtPayload, 'iat' | 'exp'> = {
     sub: userId,
@@ -56,8 +65,8 @@ function generateAccessToken(userId: string, roles: string[], sessionId: string)
   };
 
   return jwt.sign(payload, config.jwtSecret, {
-    expiresIn: config.jwtExpiresIn,
-    algorithm: 'HS256',
+    expiresIn: parseExpiresIn(config.jwtExpiresIn),
+    algorithm: 'HS256' as const,
   });
 }
 
@@ -285,34 +294,38 @@ export async function refreshTokens(
 
   if (!matchedSession) {
     // Check if this token was previously used (theft detection)
-    const allRevokedSessions = await db
-      .select()
-      .from(sessions)
-      .where(and(eq(sessions.revokedAt, sessions.revokedAt)));
+    // Query sessions that have been revoked (revokedAt is NOT null)
+    const allRevokedSessions = await sql`
+      SELECT * FROM sessions WHERE revoked_at IS NOT NULL
+    `;
 
-    for (const session of allRevokedSessions) {
-      const matches = await compareRefreshToken(refreshToken, session.refreshTokenHash);
+    for (const revokedSession of allRevokedSessions) {
+      const sessionData = revokedSession as Record<string, unknown>;
+      const tokenHash = sessionData['refresh_token_hash'] as string;
+      const sessionUserId = sessionData['user_id'] as string;
+      const sessionId = sessionData['id'] as string;
+      const matches = await compareRefreshToken(refreshToken, tokenHash);
       if (matches) {
         // THEFT DETECTED — revoke all sessions for this user
         logger.error(
-          { userId: session.userId },
+          { userId: sessionUserId },
           'Refresh token reuse detected — possible theft. Revoking all sessions.',
         );
 
         await db
           .update(sessions)
           .set({ revokedAt: new Date() })
-          .where(and(eq(sessions.userId, session.userId), isNull(sessions.revokedAt)));
+          .where(and(eq(sessions.userId, sessionUserId), isNull(sessions.revokedAt)));
 
         // Emit security event
         await db.insert(outboxEvents).values({
           type: 'security.token_theft_detected',
           payload: {
-            userId: session.userId,
-            sessionId: session.id,
+            userId: sessionUserId,
+            sessionId,
             ip,
           },
-          actorId: session.userId,
+          actorId: sessionUserId,
         });
 
         throw new UnauthorizedError(

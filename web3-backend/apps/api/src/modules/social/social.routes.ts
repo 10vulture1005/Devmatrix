@@ -1,10 +1,34 @@
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
-import { eq, and, isNull, ne } from 'drizzle-orm';
-import { db, users, follows, blocks, mutes, outboxEvents, sql } from '@web3social/db';
-import { NotFoundError, BusinessError, ValidationError } from '@web3social/errors';
+import { sql } from '@web3social/db';
+import { NotFoundError, BusinessError } from '@web3social/errors';
 import { paginationSchema, type PaginatedResponse, type PublicUserProfile } from '@web3social/types';
 import { authenticateRequest, optionalAuth } from '../../middleware/auth.middleware.js';
 import { writeLimiter, readLimiter } from '../../middleware/rate-limit.middleware.js';
+
+function getUsername(request: FastifyRequest): string {
+  const params = request.params as Record<string, string>;
+  const username = params['username'];
+  if (!username) throw new BusinessError('INVALID_PARAMS', 'Username is required');
+  return username;
+}
+
+function parsePagination(query: unknown): { limit: number; cursor: string | undefined } {
+  const parsed = paginationSchema.safeParse(query);
+  return {
+    limit: parsed.success ? parsed.data.limit : 20,
+    cursor: parsed.success ? parsed.data.cursor : undefined,
+  };
+}
+
+function mapToPublicProfile(r: Record<string, unknown>): PublicUserProfile {
+  return {
+    id: r['id'] as string,
+    username: r['username'] as string,
+    displayName: (r['display_name'] as string) ?? null,
+    profile: { bio: null, avatarUrl: null, websiteUrl: null, location: null },
+    createdAt: (r['created_at'] as Date).toISOString(),
+  };
+}
 
 export async function socialRoutes(app: FastifyInstance): Promise<void> {
   // ─── POST /:username/follow ──────────────────────────────────────────────
@@ -12,25 +36,20 @@ export async function socialRoutes(app: FastifyInstance): Promise<void> {
   app.post(
     '/:username/follow',
     { preHandler: [authenticateRequest, writeLimiter] },
-    async (
-      request: FastifyRequest<{ Params: { username: string } }>,
-      reply: FastifyReply,
-    ) => {
+    async (request: FastifyRequest, reply: FastifyReply) => {
       const userId = request.user!.userId;
-      const { username } = request.params;
+      const username = getUsername(request);
 
-      // Look up target
       const [target] = await sql`
         SELECT id FROM users WHERE LOWER(username) = LOWER(${username}) AND deleted_at IS NULL LIMIT 1
       `;
       if (!target) throw new NotFoundError('user', username);
-      const targetId = target.id as string;
+      const targetId = target['id'] as string;
 
       if (targetId === userId) {
         throw new BusinessError('CANNOT_FOLLOW_SELF', 'You cannot follow yourself');
       }
 
-      // Check if blocked
       const [blocked] = await sql`
         SELECT id FROM blocks WHERE blocker_id = ${targetId} AND blocked_id = ${userId} LIMIT 1
       `;
@@ -38,34 +57,27 @@ export async function socialRoutes(app: FastifyInstance): Promise<void> {
         throw new BusinessError('BLOCKED', 'You are blocked by this user');
       }
 
-      // Check existing follow
       const [existingFollow] = await sql`
         SELECT id, deleted_at FROM follows
         WHERE follower_id = ${userId} AND following_id = ${targetId}
         LIMIT 1
       `;
 
-      if (existingFollow && !existingFollow.deleted_at) {
-        // Already following — idempotent
+      if (existingFollow && !existingFollow['deleted_at']) {
         return reply.send({ following: true });
       }
 
-      if (existingFollow && existingFollow.deleted_at) {
-        // Restore soft-deleted follow
+      if (existingFollow && existingFollow['deleted_at']) {
         await sql.begin(async (tx) => {
-          await tx`UPDATE follows SET deleted_at = NULL WHERE id = ${existingFollow.id as string}`;
+          await tx`UPDATE follows SET deleted_at = NULL WHERE id = ${existingFollow['id'] as string}`;
           await tx`
             INSERT INTO outbox_events (type, payload, actor_id)
             VALUES ('user.followed', ${JSON.stringify({ followerId: userId, followingId: targetId })}::jsonb, ${userId})
           `;
         });
       } else {
-        // New follow
         await sql.begin(async (tx) => {
-          await tx`
-            INSERT INTO follows (follower_id, following_id)
-            VALUES (${userId}, ${targetId})
-          `;
+          await tx`INSERT INTO follows (follower_id, following_id) VALUES (${userId}, ${targetId})`;
           await tx`
             INSERT INTO outbox_events (type, payload, actor_id)
             VALUES ('user.followed', ${JSON.stringify({ followerId: userId, followingId: targetId })}::jsonb, ${userId})
@@ -82,12 +94,9 @@ export async function socialRoutes(app: FastifyInstance): Promise<void> {
   app.delete(
     '/:username/follow',
     { preHandler: [authenticateRequest, writeLimiter] },
-    async (
-      request: FastifyRequest<{ Params: { username: string } }>,
-      reply: FastifyReply,
-    ) => {
+    async (request: FastifyRequest, reply: FastifyReply) => {
       const userId = request.user!.userId;
-      const { username } = request.params;
+      const username = getUsername(request);
 
       const [target] = await sql`
         SELECT id FROM users WHERE LOWER(username) = LOWER(${username}) AND deleted_at IS NULL LIMIT 1
@@ -95,9 +104,8 @@ export async function socialRoutes(app: FastifyInstance): Promise<void> {
       if (!target) {
         return reply.send({ following: false });
       }
-      const targetId = target.id as string;
+      const targetId = target['id'] as string;
 
-      // Soft delete
       await sql`
         UPDATE follows SET deleted_at = NOW()
         WHERE follower_id = ${userId} AND following_id = ${targetId} AND deleted_at IS NULL
@@ -112,20 +120,15 @@ export async function socialRoutes(app: FastifyInstance): Promise<void> {
   app.get(
     '/:username/followers',
     { preHandler: [optionalAuth, readLimiter] },
-    async (
-      request: FastifyRequest<{ Params: { username: string }; Querystring: { cursor?: string; limit?: string } }>,
-      reply: FastifyReply,
-    ) => {
-      const { username } = request.params;
-      const parsed = paginationSchema.safeParse(request.query);
-      const limit = parsed.success ? parsed.data.limit : 20;
-      const cursor = parsed.success ? parsed.data.cursor : undefined;
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const username = getUsername(request);
+      const { limit, cursor } = parsePagination(request.query);
 
       const [target] = await sql`
         SELECT id FROM users WHERE LOWER(username) = LOWER(${username}) AND deleted_at IS NULL LIMIT 1
       `;
       if (!target) throw new NotFoundError('user', username);
-      const targetId = target.id as string;
+      const targetId = target['id'] as string;
 
       let cursorDate: Date | null = null;
       let cursorId: string | null = null;
@@ -142,68 +145,47 @@ export async function socialRoutes(app: FastifyInstance): Promise<void> {
         }
       }
 
-      // Build query
       let followerRows: Array<Record<string, unknown>>;
       if (cursorDate && cursorId) {
         followerRows = await sql`
           SELECT u.id, u.username, u.display_name, u.created_at, f.created_at as follow_date
-          FROM follows f
-          JOIN users u ON f.follower_id = u.id
-          WHERE f.following_id = ${targetId}
-            AND f.deleted_at IS NULL
-            AND u.deleted_at IS NULL
+          FROM follows f JOIN users u ON f.follower_id = u.id
+          WHERE f.following_id = ${targetId} AND f.deleted_at IS NULL AND u.deleted_at IS NULL
             AND (f.created_at, u.id) < (${cursorDate}, ${cursorId})
-          ORDER BY f.created_at DESC, u.id DESC
-          LIMIT ${limit + 1}
+          ORDER BY f.created_at DESC, u.id DESC LIMIT ${limit + 1}
         `;
       } else {
         followerRows = await sql`
           SELECT u.id, u.username, u.display_name, u.created_at, f.created_at as follow_date
-          FROM follows f
-          JOIN users u ON f.follower_id = u.id
-          WHERE f.following_id = ${targetId}
-            AND f.deleted_at IS NULL
-            AND u.deleted_at IS NULL
-          ORDER BY f.created_at DESC, u.id DESC
-          LIMIT ${limit + 1}
+          FROM follows f JOIN users u ON f.follower_id = u.id
+          WHERE f.following_id = ${targetId} AND f.deleted_at IS NULL AND u.deleted_at IS NULL
+          ORDER BY f.created_at DESC, u.id DESC LIMIT ${limit + 1}
         `;
       }
 
-      // Filter out blocked users if requester is authenticated
       if (request.user) {
-        const blockedIds = await sql`
-          SELECT blocked_id FROM blocks WHERE blocker_id = ${request.user.userId}
-        `;
-        const blockedSet = new Set(blockedIds.map((b) => b.blocked_id as string));
-        followerRows = followerRows.filter((r) => !blockedSet.has(r.id as string));
+        const blockedIds = await sql`SELECT blocked_id FROM blocks WHERE blocker_id = ${request.user.userId}`;
+        const blockedSet = new Set(blockedIds.map((b) => b['blocked_id'] as string));
+        followerRows = followerRows.filter((r) => !blockedSet.has(r['id'] as string));
       }
 
       const hasMore = followerRows.length > limit;
       if (hasMore) followerRows.pop();
 
-      // Get total count
       const [countResult] = await sql`
-        SELECT COUNT(*) as count FROM follows
-        WHERE following_id = ${targetId} AND deleted_at IS NULL
+        SELECT COUNT(*) as count FROM follows WHERE following_id = ${targetId} AND deleted_at IS NULL
       `;
-      const total = parseInt(String(countResult?.count ?? '0'), 10);
+      const total = parseInt(String(countResult?.['count'] ?? '0'), 10);
 
       let nextCursor: string | null = null;
       if (hasMore && followerRows.length > 0) {
         const last = followerRows[followerRows.length - 1]!;
         nextCursor = Buffer.from(
-          JSON.stringify({ created_at: (last.follow_date as Date).toISOString(), id: last.id }),
+          JSON.stringify({ created_at: (last['follow_date'] as Date).toISOString(), id: last['id'] }),
         ).toString('base64');
       }
 
-      const data: PublicUserProfile[] = followerRows.map((r) => ({
-        id: r.id as string,
-        username: r.username as string,
-        displayName: (r.display_name as string) ?? null,
-        profile: { bio: null, avatarUrl: null, websiteUrl: null, location: null },
-        createdAt: (r.created_at as Date).toISOString(),
-      }));
-
+      const data: PublicUserProfile[] = followerRows.map(mapToPublicProfile);
       const response: PaginatedResponse<PublicUserProfile> = { data, nextCursor, total };
       return reply.send(response);
     },
@@ -214,20 +196,15 @@ export async function socialRoutes(app: FastifyInstance): Promise<void> {
   app.get(
     '/:username/following',
     { preHandler: [optionalAuth, readLimiter] },
-    async (
-      request: FastifyRequest<{ Params: { username: string }; Querystring: { cursor?: string; limit?: string } }>,
-      reply: FastifyReply,
-    ) => {
-      const { username } = request.params;
-      const parsed = paginationSchema.safeParse(request.query);
-      const limit = parsed.success ? parsed.data.limit : 20;
-      const cursor = parsed.success ? parsed.data.cursor : undefined;
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const username = getUsername(request);
+      const { limit, cursor } = parsePagination(request.query);
 
       const [target] = await sql`
         SELECT id FROM users WHERE LOWER(username) = LOWER(${username}) AND deleted_at IS NULL LIMIT 1
       `;
       if (!target) throw new NotFoundError('user', username);
-      const targetId = target.id as string;
+      const targetId = target['id'] as string;
 
       let cursorDate: Date | null = null;
       let cursorId: string | null = null;
@@ -248,61 +225,43 @@ export async function socialRoutes(app: FastifyInstance): Promise<void> {
       if (cursorDate && cursorId) {
         followingRows = await sql`
           SELECT u.id, u.username, u.display_name, u.created_at, f.created_at as follow_date
-          FROM follows f
-          JOIN users u ON f.following_id = u.id
-          WHERE f.follower_id = ${targetId}
-            AND f.deleted_at IS NULL
-            AND u.deleted_at IS NULL
+          FROM follows f JOIN users u ON f.following_id = u.id
+          WHERE f.follower_id = ${targetId} AND f.deleted_at IS NULL AND u.deleted_at IS NULL
             AND (f.created_at, u.id) < (${cursorDate}, ${cursorId})
-          ORDER BY f.created_at DESC, u.id DESC
-          LIMIT ${limit + 1}
+          ORDER BY f.created_at DESC, u.id DESC LIMIT ${limit + 1}
         `;
       } else {
         followingRows = await sql`
           SELECT u.id, u.username, u.display_name, u.created_at, f.created_at as follow_date
-          FROM follows f
-          JOIN users u ON f.following_id = u.id
-          WHERE f.follower_id = ${targetId}
-            AND f.deleted_at IS NULL
-            AND u.deleted_at IS NULL
-          ORDER BY f.created_at DESC, u.id DESC
-          LIMIT ${limit + 1}
+          FROM follows f JOIN users u ON f.following_id = u.id
+          WHERE f.follower_id = ${targetId} AND f.deleted_at IS NULL AND u.deleted_at IS NULL
+          ORDER BY f.created_at DESC, u.id DESC LIMIT ${limit + 1}
         `;
       }
 
       if (request.user) {
-        const blockedIds = await sql`
-          SELECT blocked_id FROM blocks WHERE blocker_id = ${request.user.userId}
-        `;
-        const blockedSet = new Set(blockedIds.map((b) => b.blocked_id as string));
-        followingRows = followingRows.filter((r) => !blockedSet.has(r.id as string));
+        const blockedIds = await sql`SELECT blocked_id FROM blocks WHERE blocker_id = ${request.user.userId}`;
+        const blockedSet = new Set(blockedIds.map((b) => b['blocked_id'] as string));
+        followingRows = followingRows.filter((r) => !blockedSet.has(r['id'] as string));
       }
 
       const hasMore = followingRows.length > limit;
       if (hasMore) followingRows.pop();
 
       const [countResult] = await sql`
-        SELECT COUNT(*) as count FROM follows
-        WHERE follower_id = ${targetId} AND deleted_at IS NULL
+        SELECT COUNT(*) as count FROM follows WHERE follower_id = ${targetId} AND deleted_at IS NULL
       `;
-      const total = parseInt(String(countResult?.count ?? '0'), 10);
+      const total = parseInt(String(countResult?.['count'] ?? '0'), 10);
 
       let nextCursor: string | null = null;
       if (hasMore && followingRows.length > 0) {
         const last = followingRows[followingRows.length - 1]!;
         nextCursor = Buffer.from(
-          JSON.stringify({ created_at: (last.follow_date as Date).toISOString(), id: last.id }),
+          JSON.stringify({ created_at: (last['follow_date'] as Date).toISOString(), id: last['id'] }),
         ).toString('base64');
       }
 
-      const data: PublicUserProfile[] = followingRows.map((r) => ({
-        id: r.id as string,
-        username: r.username as string,
-        displayName: (r.display_name as string) ?? null,
-        profile: { bio: null, avatarUrl: null, websiteUrl: null, location: null },
-        createdAt: (r.created_at as Date).toISOString(),
-      }));
-
+      const data: PublicUserProfile[] = followingRows.map(mapToPublicProfile);
       const response: PaginatedResponse<PublicUserProfile> = { data, nextCursor, total };
       return reply.send(response);
     },
@@ -313,40 +272,28 @@ export async function socialRoutes(app: FastifyInstance): Promise<void> {
   app.post(
     '/:username/block',
     { preHandler: [authenticateRequest, writeLimiter] },
-    async (
-      request: FastifyRequest<{ Params: { username: string } }>,
-      reply: FastifyReply,
-    ) => {
+    async (request: FastifyRequest, reply: FastifyReply) => {
       const userId = request.user!.userId;
-      const { username } = request.params;
+      const username = getUsername(request);
 
       const [target] = await sql`
         SELECT id FROM users WHERE LOWER(username) = LOWER(${username}) AND deleted_at IS NULL LIMIT 1
       `;
       if (!target) throw new NotFoundError('user', username);
-      const targetId = target.id as string;
+      const targetId = target['id'] as string;
 
       if (targetId === userId) {
         throw new BusinessError('CANNOT_BLOCK_SELF', 'You cannot block yourself');
       }
 
       await sql.begin(async (tx) => {
-        // Upsert block
-        await tx`
-          INSERT INTO blocks (blocker_id, blocked_id)
-          VALUES (${userId}, ${targetId})
-          ON CONFLICT DO NOTHING
-        `;
-
-        // Soft-delete follows in both directions
+        await tx`INSERT INTO blocks (blocker_id, blocked_id) VALUES (${userId}, ${targetId}) ON CONFLICT DO NOTHING`;
         await tx`
           UPDATE follows SET deleted_at = NOW()
           WHERE ((follower_id = ${userId} AND following_id = ${targetId})
             OR (follower_id = ${targetId} AND following_id = ${userId}))
             AND deleted_at IS NULL
         `;
-
-        // Outbox event
         await tx`
           INSERT INTO outbox_events (type, payload, actor_id)
           VALUES ('user.blocked', ${JSON.stringify({ blockerId: userId, blockedId: targetId })}::jsonb, ${userId})
@@ -362,21 +309,17 @@ export async function socialRoutes(app: FastifyInstance): Promise<void> {
   app.delete(
     '/:username/block',
     { preHandler: [authenticateRequest, writeLimiter] },
-    async (
-      request: FastifyRequest<{ Params: { username: string } }>,
-      reply: FastifyReply,
-    ) => {
+    async (request: FastifyRequest, reply: FastifyReply) => {
       const userId = request.user!.userId;
-      const { username } = request.params;
+      const username = getUsername(request);
 
       const [target] = await sql`
         SELECT id FROM users WHERE LOWER(username) = LOWER(${username}) AND deleted_at IS NULL LIMIT 1
       `;
       if (!target) return reply.send({ blocked: false });
-      const targetId = target.id as string;
+      const targetId = target['id'] as string;
 
       await sql`DELETE FROM blocks WHERE blocker_id = ${userId} AND blocked_id = ${targetId}`;
-
       return reply.send({ blocked: false });
     },
   );
@@ -386,20 +329,16 @@ export async function socialRoutes(app: FastifyInstance): Promise<void> {
   app.post(
     '/:username/mute',
     { preHandler: [authenticateRequest, writeLimiter] },
-    async (
-      request: FastifyRequest<{ Params: { username: string } }>,
-      reply: FastifyReply,
-    ) => {
+    async (request: FastifyRequest, reply: FastifyReply) => {
       const userId = request.user!.userId;
-      const { username } = request.params;
+      const username = getUsername(request);
 
       const [target] = await sql`
         SELECT id FROM users WHERE LOWER(username) = LOWER(${username}) AND deleted_at IS NULL LIMIT 1
       `;
       if (!target) throw new NotFoundError('user', username);
-      const targetId = target.id as string;
+      const targetId = target['id'] as string;
 
-      // Upsert mute
       await sql`
         INSERT INTO mutes (muter_id, muted_id, muted_type)
         VALUES (${userId}, ${targetId}, 'user')
@@ -415,21 +354,17 @@ export async function socialRoutes(app: FastifyInstance): Promise<void> {
   app.delete(
     '/:username/mute',
     { preHandler: [authenticateRequest, writeLimiter] },
-    async (
-      request: FastifyRequest<{ Params: { username: string } }>,
-      reply: FastifyReply,
-    ) => {
+    async (request: FastifyRequest, reply: FastifyReply) => {
       const userId = request.user!.userId;
-      const { username } = request.params;
+      const username = getUsername(request);
 
       const [target] = await sql`
         SELECT id FROM users WHERE LOWER(username) = LOWER(${username}) AND deleted_at IS NULL LIMIT 1
       `;
       if (!target) return reply.send({ muted: false });
-      const targetId = target.id as string;
+      const targetId = target['id'] as string;
 
       await sql`DELETE FROM mutes WHERE muter_id = ${userId} AND muted_id = ${targetId}`;
-
       return reply.send({ muted: false });
     },
   );
@@ -439,40 +374,20 @@ export async function socialRoutes(app: FastifyInstance): Promise<void> {
   app.get(
     '/me/blocks',
     { preHandler: [authenticateRequest, readLimiter] },
-    async (
-      request: FastifyRequest<{ Querystring: { cursor?: string; limit?: string } }>,
-      reply: FastifyReply,
-    ) => {
+    async (request: FastifyRequest, reply: FastifyReply) => {
       const userId = request.user!.userId;
-      const parsed = paginationSchema.safeParse(request.query);
-      const limit = parsed.success ? parsed.data.limit : 20;
+      const { limit } = parsePagination(request.query);
 
       const blockedRows = await sql`
         SELECT u.id, u.username, u.display_name, u.created_at
-        FROM blocks b
-        JOIN users u ON b.blocked_id = u.id
+        FROM blocks b JOIN users u ON b.blocked_id = u.id
         WHERE b.blocker_id = ${userId}
-        ORDER BY b.created_at DESC
-        LIMIT ${limit}
+        ORDER BY b.created_at DESC LIMIT ${limit}
       `;
 
-      const data: PublicUserProfile[] = blockedRows.map((r) => ({
-        id: r.id as string,
-        username: r.username as string,
-        displayName: (r.display_name as string) ?? null,
-        profile: { bio: null, avatarUrl: null, websiteUrl: null, location: null },
-        createdAt: (r.created_at as Date).toISOString(),
-      }));
-
-      const [countResult] = await sql`
-        SELECT COUNT(*) as count FROM blocks WHERE blocker_id = ${userId}
-      `;
-
-      return reply.send({
-        data,
-        nextCursor: null,
-        total: parseInt(String(countResult?.count ?? '0'), 10),
-      });
+      const data: PublicUserProfile[] = blockedRows.map(mapToPublicProfile);
+      const [countResult] = await sql`SELECT COUNT(*) as count FROM blocks WHERE blocker_id = ${userId}`;
+      return reply.send({ data, nextCursor: null, total: parseInt(String(countResult?.['count'] ?? '0'), 10) });
     },
   );
 
@@ -481,40 +396,20 @@ export async function socialRoutes(app: FastifyInstance): Promise<void> {
   app.get(
     '/me/mutes',
     { preHandler: [authenticateRequest, readLimiter] },
-    async (
-      request: FastifyRequest<{ Querystring: { cursor?: string; limit?: string } }>,
-      reply: FastifyReply,
-    ) => {
+    async (request: FastifyRequest, reply: FastifyReply) => {
       const userId = request.user!.userId;
-      const parsed = paginationSchema.safeParse(request.query);
-      const limit = parsed.success ? parsed.data.limit : 20;
+      const { limit } = parsePagination(request.query);
 
       const mutedRows = await sql`
         SELECT u.id, u.username, u.display_name, u.created_at
-        FROM mutes m
-        JOIN users u ON m.muted_id = u.id
+        FROM mutes m JOIN users u ON m.muted_id = u.id
         WHERE m.muter_id = ${userId}
-        ORDER BY m.created_at DESC
-        LIMIT ${limit}
+        ORDER BY m.created_at DESC LIMIT ${limit}
       `;
 
-      const data: PublicUserProfile[] = mutedRows.map((r) => ({
-        id: r.id as string,
-        username: r.username as string,
-        displayName: (r.display_name as string) ?? null,
-        profile: { bio: null, avatarUrl: null, websiteUrl: null, location: null },
-        createdAt: (r.created_at as Date).toISOString(),
-      }));
-
-      const [countResult] = await sql`
-        SELECT COUNT(*) as count FROM mutes WHERE muter_id = ${userId}
-      `;
-
-      return reply.send({
-        data,
-        nextCursor: null,
-        total: parseInt(String(countResult?.count ?? '0'), 10),
-      });
+      const data: PublicUserProfile[] = mutedRows.map(mapToPublicProfile);
+      const [countResult] = await sql`SELECT COUNT(*) as count FROM mutes WHERE muter_id = ${userId}`;
+      return reply.send({ data, nextCursor: null, total: parseInt(String(countResult?.['count'] ?? '0'), 10) });
     },
   );
 }

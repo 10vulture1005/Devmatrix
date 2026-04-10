@@ -1,11 +1,10 @@
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import { eq } from 'drizzle-orm';
-import { db, users, userProfiles, outboxEvents, sql } from '@web3social/db';
+import { db, users, userProfiles, sql } from '@web3social/db';
 import { NotFoundError, ValidationError } from '@web3social/errors';
 import {
   profileUpdateSchema,
   checkUsernameSchema,
-  usernameSchema,
   RESERVED_USERNAMES,
   type UserProfile,
   type PublicUserProfile,
@@ -83,7 +82,6 @@ export async function identityRoutes(app: FastifyInstance): Promise<void> {
       const now = new Date();
 
       await sql.begin(async (tx) => {
-        // Update user display name if provided
         if (displayName !== undefined) {
           await tx`
             UPDATE users SET display_name = ${displayName}, updated_at = ${now}
@@ -91,7 +89,6 @@ export async function identityRoutes(app: FastifyInstance): Promise<void> {
           `;
         }
 
-        // Update profile
         const updateFields: Record<string, string | undefined> = {};
         if (bio !== undefined) updateFields['bio'] = bio;
         if (avatarUrl !== undefined) updateFields['avatar_url'] = avatarUrl;
@@ -108,14 +105,12 @@ export async function identityRoutes(app: FastifyInstance): Promise<void> {
           `);
         }
 
-        // Outbox event
         await tx`
           INSERT INTO outbox_events (type, payload, actor_id)
           VALUES ('profile.updated', ${JSON.stringify({ userId, changes: parsed.data })}::jsonb, ${userId})
         `;
       });
 
-      // Return updated profile
       const [user] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
       const [profile] = await db.select().from(userProfiles).where(eq(userProfiles.userId, userId)).limit(1);
 
@@ -154,12 +149,10 @@ export async function identityRoutes(app: FastifyInstance): Promise<void> {
 
     const { username } = parsed.data;
 
-    // Check reserved list
     if ((RESERVED_USERNAMES as readonly string[]).includes(username.toLowerCase())) {
       return reply.send({ available: false, username });
     }
 
-    // Check DB (case-insensitive)
     const [existing] = await sql`
       SELECT id FROM users WHERE LOWER(username) = LOWER(${username}) LIMIT 1
     `;
@@ -172,11 +165,10 @@ export async function identityRoutes(app: FastifyInstance): Promise<void> {
   app.get(
     '/:username',
     { preHandler: [optionalAuth, readLimiter] },
-    async (
-      request: FastifyRequest<{ Params: { username: string } }>,
-      reply: FastifyReply,
-    ) => {
-      const { username } = request.params;
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const params = request.params as Record<string, string>;
+      const username = params['username'];
+      if (!username) throw new ValidationError('username', 'Username is required');
 
       const [user] = await sql`
         SELECT * FROM users WHERE LOWER(username) = LOWER(${username}) LIMIT 1
@@ -190,9 +182,6 @@ export async function identityRoutes(app: FastifyInstance): Promise<void> {
       if (typedUser['deleted_at'] || typedUser['status'] === 'deleted') {
         throw new NotFoundError('user', username);
       }
-
-      // Shadowban: visible to the user themselves, invisible to others
-      // (but we still return the profile normally — shadowban is invisible)
 
       const userId = typedUser['id'] as string;
       const [profile] = await db

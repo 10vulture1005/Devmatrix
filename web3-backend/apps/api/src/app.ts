@@ -91,7 +91,7 @@ export async function buildApp(): Promise<FastifyInstance> {
       'validation' in error &&
       'statusCode' in error
     ) {
-      const fastifyError = error as { statusCode: number; message: string };
+      const fastifyError = error as unknown as { statusCode: number; message: string };
       return reply.status(fastifyError.statusCode).send({
         error: {
           code: 'VALIDATION_ERROR',

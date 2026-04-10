@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import { eq, and, ne } from 'drizzle-orm';
-import { db, walletAddresses, externalIdentities, outboxEvents, sql } from '@web3social/db';
+import { db, walletAddresses, externalIdentities, sql } from '@web3social/db';
 import { ConflictError, NotFoundError, BusinessError, ValidationError } from '@web3social/errors';
 import { linkWalletSchema, evmAddressSchema } from '@web3social/types';
 import type { WalletInfo } from '@web3social/types';
@@ -61,14 +61,12 @@ export async function walletRoutes(app: FastifyInstance): Promise<void> {
       const normalizedAddress = address.toLowerCase();
       const redis = getRedisClient();
 
-      // Verify nonce
       const nonceKey = `nonce:${normalizedAddress}`;
       const storedNonce = await redis.get(nonceKey);
       if (!storedNonce || storedNonce !== nonce) {
         throw new ValidationError('nonce', 'Invalid or expired nonce');
       }
 
-      // Verify signature
       const message = `Sign in to ${config.appName}\n\nNonce: ${nonce}\nIssued at: ${new Date().toISOString()}\n\nThis request will expire in 5 minutes.`;
       let recoveredAddress: string;
       try {
@@ -88,7 +86,6 @@ export async function walletRoutes(app: FastifyInstance): Promise<void> {
 
       await redis.del(nonceKey);
 
-      // Check if address is already linked to another user
       const [existing] = await db
         .select()
         .from(walletAddresses)
@@ -99,7 +96,6 @@ export async function walletRoutes(app: FastifyInstance): Promise<void> {
         throw new ConflictError('wallet_address', 'address');
       }
 
-      // Insert in transaction
       const result = await sql.begin(async (tx) => {
         const [wallet] = await tx`
           INSERT INTO wallet_addresses (user_id, address, chain_id, is_primary, verified_at)
@@ -142,11 +138,12 @@ export async function walletRoutes(app: FastifyInstance): Promise<void> {
       preHandler: [authenticateRequest, writeLimiter],
       onResponse: [auditLog('wallet.unlink', 'wallet')],
     },
-    async (
-      request: FastifyRequest<{ Params: { address: string } }>,
-      reply: FastifyReply,
-    ) => {
-      const addressParsed = evmAddressSchema.safeParse(request.params.address);
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const params = request.params as Record<string, string>;
+      const addressParam = params['address'];
+      if (!addressParam) throw new ValidationError('address', 'Address is required');
+
+      const addressParsed = evmAddressSchema.safeParse(addressParam);
       if (!addressParsed.success) {
         throw new ValidationError('address', 'Invalid EVM address');
       }
@@ -154,7 +151,6 @@ export async function walletRoutes(app: FastifyInstance): Promise<void> {
       const normalizedAddress = addressParsed.data;
       const userId = request.user!.userId;
 
-      // Check ownership
       const [wallet] = await db
         .select()
         .from(walletAddresses)
@@ -165,7 +161,6 @@ export async function walletRoutes(app: FastifyInstance): Promise<void> {
         throw new NotFoundError('wallet', normalizedAddress);
       }
 
-      // Check if this is the last identity
       const identities = await db
         .select()
         .from(externalIdentities)
@@ -178,7 +173,6 @@ export async function walletRoutes(app: FastifyInstance): Promise<void> {
         );
       }
 
-      // Delete in transaction
       await sql.begin(async (tx) => {
         await tx`DELETE FROM wallet_addresses WHERE id = ${wallet.id}`;
         await tx`DELETE FROM external_identities WHERE user_id = ${userId} AND provider = 'wallet' AND provider_id = ${normalizedAddress}`;
@@ -196,11 +190,12 @@ export async function walletRoutes(app: FastifyInstance): Promise<void> {
       preHandler: [authenticateRequest, writeLimiter],
       onResponse: [auditLog('wallet.set_primary', 'wallet')],
     },
-    async (
-      request: FastifyRequest<{ Params: { address: string } }>,
-      reply: FastifyReply,
-    ) => {
-      const addressParsed = evmAddressSchema.safeParse(request.params.address);
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const params = request.params as Record<string, string>;
+      const addressParam = params['address'];
+      if (!addressParam) throw new ValidationError('address', 'Address is required');
+
+      const addressParsed = evmAddressSchema.safeParse(addressParam);
       if (!addressParsed.success) {
         throw new ValidationError('address', 'Invalid EVM address');
       }
@@ -208,7 +203,6 @@ export async function walletRoutes(app: FastifyInstance): Promise<void> {
       const normalizedAddress = addressParsed.data;
       const userId = request.user!.userId;
 
-      // Check ownership
       const [wallet] = await db
         .select()
         .from(walletAddresses)
@@ -219,7 +213,6 @@ export async function walletRoutes(app: FastifyInstance): Promise<void> {
         throw new NotFoundError('wallet', normalizedAddress);
       }
 
-      // Update in transaction
       await sql.begin(async (tx) => {
         await tx`UPDATE wallet_addresses SET is_primary = false WHERE user_id = ${userId}`;
         await tx`UPDATE wallet_addresses SET is_primary = true WHERE id = ${wallet.id}`;

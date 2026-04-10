@@ -39,9 +39,8 @@ function extractResourceId(request: FastifyRequest, reply: FastifyReply): string
 
   // Try to extract from response body
   try {
-    const payload = reply.getSerializationFunction
-      ? undefined
-      : (reply as unknown as { payload?: string }).payload;
+    const raw = reply as unknown as { payload?: string };
+    const payload = raw.payload;
     if (typeof payload === 'string') {
       const parsed: unknown = JSON.parse(payload);
       if (typeof parsed === 'object' && parsed !== null && 'id' in parsed) {

@@ -17,11 +17,9 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
   app.get(
     '/nonce',
     { preHandler: [authLimiter] },
-    async (
-      request: FastifyRequest<{ Querystring: { address?: string } }>,
-      reply: FastifyReply,
-    ) => {
-      const address = request.query.address;
+    async (request: FastifyRequest, reply: FastifyReply) => {
+      const query = request.query as Record<string, string | undefined>;
+      const address = query['address'];
       if (!address) {
         throw new ValidationError('address', 'Address query parameter is required');
       }

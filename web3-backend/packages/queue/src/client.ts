@@ -1,16 +1,18 @@
 import Redis from 'ioredis';
 
-const redisUrl = process.env['REDIS_URL'];
-
-if (!redisUrl) {
-  throw new Error('REDIS_URL environment variable is not set');
+function getRedisUrl(): string {
+  const url = process.env['REDIS_URL'];
+  if (!url) {
+    throw new Error('REDIS_URL environment variable is not set');
+  }
+  return url;
 }
 
 let redisClient: Redis | null = null;
 
 export function getRedisClient(): Redis {
   if (!redisClient) {
-    redisClient = new Redis(redisUrl, {
+    redisClient = new Redis(getRedisUrl(), {
       maxRetriesPerRequest: null,
       enableReadyCheck: true,
       retryStrategy(times: number) {

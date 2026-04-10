@@ -10,8 +10,8 @@ export interface ErrorJSON {
 export class AppError extends Error {
   public readonly code: string;
   public readonly statusCode: number;
-  public readonly field?: string;
-  public traceId?: string;
+  public readonly field: string | undefined;
+  public traceId: string | undefined;
 
   constructor(message: string, code: string, statusCode: number, field?: string) {
     super(message);
@@ -19,6 +19,7 @@ export class AppError extends Error {
     this.code = code;
     this.statusCode = statusCode;
     this.field = field;
+    this.traceId = undefined;
     Error.captureStackTrace(this, this.constructor);
   }
 

@@ -8,7 +8,7 @@ import {
   ValidationError,
   RateLimitError,
   BusinessError,
-} from '@web3social/errors';
+} from './index.js';
 
 describe('Error Classes', () => {
   describe('AppError', () => {
