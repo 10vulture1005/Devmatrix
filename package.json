@@ -1,0 +1,23 @@
+{
+  "name": "pro",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+"scripts": {
+  "dev:frontend": "cd frontend && npm run dev",
+  "dev:backend": "cd backend && node index.js",
+  "dev:ml": "cd ml && source venv/bin/activate && uvicorn main:app --reload"
+},
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/10vulture1005/Devmatrix.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/10vulture1005/Devmatrix/issues"
+  },
+  "homepage": "https://github.com/10vulture1005/Devmatrix#readme"
+}
